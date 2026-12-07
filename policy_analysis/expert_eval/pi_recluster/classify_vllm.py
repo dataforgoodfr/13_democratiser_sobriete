@@ -199,7 +199,12 @@ def _make_llm(args):
         enable_chunked_prefill=True,
         trust_remote_code=True,
     )
-    sampling = SamplingParams(temperature=0, max_tokens=max_tokens, **_sampling_extra(schema))
+    sampling = SamplingParams(
+        temperature=0,
+        max_tokens=max_tokens,
+        truncate_prompt_tokens=args.max_model_len - max_tokens - 16,
+        **_sampling_extra(schema),
+    )
     return llm, sampling
 
 

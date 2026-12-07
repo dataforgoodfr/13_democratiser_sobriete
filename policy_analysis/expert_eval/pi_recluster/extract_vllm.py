@@ -95,7 +95,12 @@ def _make_llm(args):
         trust_remote_code=True,
         **kwargs,
     )
-    sampling = SamplingParams(temperature=0.01, max_tokens=args.max_tokens, **extra)
+    sampling = SamplingParams(
+        temperature=0.01,
+        max_tokens=args.max_tokens,
+        truncate_prompt_tokens=args.max_model_len - args.max_tokens - 16,
+        **extra,
+    )
     return llm, sampling
 
 
@@ -213,7 +218,7 @@ def main() -> None:
     ap.add_argument("--max-tokens", type=int, default=1024)
     ap.add_argument("--tensor-parallel-size", type=int,
                     default=len(os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")))
-    ap.add_argument("--gpu-memory-utilization", type=float, default=0.92)
+    ap.add_argument("--gpu-memory-utilization", type=float, default=0.95)
     ap.add_argument("--chunk-size", type=int, default=8_000)
     ap.add_argument("--max-input-chars", type=int, default=10_000,
                     help="truncate outlier chunks to stay safely within --max-model-len")
