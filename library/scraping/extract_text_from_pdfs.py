@@ -19,7 +19,7 @@ from library.database.text_extraction_queue_crud import (
     mark_paper_processed,
     mark_paper_failed,
 )
-from library.connectors.s3 import upload_to_s3, get_s3_client
+from library.connectors.s3 import download_from_s3, get_s3_client, read_text_from_s3, upload_to_s3
 from library.scraping.extract_pdf_content import (
     get_markdown_pymupdf,
     get_raw_text_pymupdf,
@@ -53,6 +53,7 @@ def process_pdf(
     markdown: bool = False,
     max_pages: int = 20,
     ocr: bool = False,
+    keep_local: bool = False,
 ) -> None:
     """Extract text from a single PDF and save it as md to S3."""
 
@@ -64,8 +65,8 @@ def process_pdf(
         pdf_filename = f"tmp/{document_id}.pdf"
         output_filename = f"tmp/{document_id}.{mode}"
 
-        pdf_url = f"{s3_folder}/pdf/{document_id}.pdf"
-        os.system(f"wget -q {pdf_url} -O {pdf_filename}")
+        # authenticated: the bucket no longer serves objects anonymously
+        download_from_s3(f"{s3_prefix}/pdf/{document_id}.pdf", pdf_filename, _get_s3())
         if markdown:
             text, used_ocr = get_markdown_pymupdf(
                 pdf_filename, max_pages_at_once=max_pages, ocr=ocr
@@ -77,6 +78,11 @@ def process_pdf(
 
         s3_key = f"{s3_prefix}/{mode}/{document_id}.{mode}"
         upload_to_s3(output_filename, s3_key, _get_s3())
+        if keep_local:
+            # local copy under outputs/<batch>/<mode>/, input of save_txt_as_parquet.py
+            local_dir = f"outputs/{s3_prefix.split('/')[-1]}/{mode}"
+            os.makedirs(local_dir, exist_ok=True)
+            shutil.copy(output_filename, f"{local_dir}/{document_id}.{mode}")
 
         mark_paper_processed(document_id, s3_folder, mode)
 
@@ -96,12 +102,9 @@ def process_pdf(
 
 
 def get_ids_for_folder(s3_folder: str) -> list[str]:
-    ids_url = f"{s3_folder}/ids.txt"
-    ids_path = "ids.txt"
-    os.system(f"wget -q {ids_url} -O {ids_path}")
-    with open(ids_path, "r") as f:
-        ids = [line.strip() for line in f.readlines()]
-    return ids
+    s3_prefix = s3_folder.replace(S3_HOST + "/", "")
+    content = read_text_from_s3(f"{s3_prefix}/ids.txt", _get_s3())
+    return [line.strip() for line in content.splitlines() if line.strip()]
 
 
 def clean_tmp():
@@ -110,11 +113,20 @@ def clean_tmp():
     os.makedirs("tmp", exist_ok=True)
 
 
-def main(markdown: bool, num_workers: int, max_pages: int | None, limit: int | None, ocr: bool):
+def main(
+    markdown: bool,
+    num_workers: int,
+    max_pages: int | None,
+    limit: int | None,
+    ocr: bool,
+    batches: list[str] | None = None,
+    keep_local: bool = False,
+):
     clean_tmp()
     create_tables()
     already_processed = get_already_processed_ids(mode="md" if markdown else "txt")
-    s3_folders = [f"{S3_BASE_URL}/batch_{i}" for i in range(1, 8)]
+    batches = batches or [f"batch_{i}" for i in range(1, 8)]
+    s3_folders = [f"{S3_BASE_URL}/{b}" for b in batches]
 
     all_tasks = []
     for s3_folder in s3_folders:
@@ -139,7 +151,7 @@ def main(markdown: bool, num_workers: int, max_pages: int | None, limit: int | N
                 try:
                     futures = {
                         executor.submit(
-                            process_pdf, s3_folder, doc_id, markdown, max_pages, ocr
+                            process_pdf, s3_folder, doc_id, markdown, max_pages, ocr, keep_local
                         )
                         for s3_folder, doc_id in batch
                     }
@@ -200,9 +212,22 @@ if __name__ == "__main__":
         action="store_true",
         help="Use OCR fallback when extracting markdown from PDFs (default: False)",
     )
+    parser.add_argument(
+        "--batches",
+        nargs="+",
+        default=None,
+        help="Bucket batches to process, e.g. --batches batch_8 (default: batch_1 to batch_7)",
+    )
+    parser.add_argument(
+        "--keep-local",
+        action="store_true",
+        help="Also keep each text under outputs/<batch>/<txt|md>/ (needed to build raw_texts.parquet)",
+    )
 
     args = parser.parse_args()
     main(
+        batches=args.batches,
+        keep_local=args.keep_local,
         markdown=args.md,
         num_workers=args.num_workers,
         max_pages=args.max_pages,
