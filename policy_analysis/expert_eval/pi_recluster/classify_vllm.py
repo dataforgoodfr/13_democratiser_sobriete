@@ -80,13 +80,18 @@ def _load_done(path: Path) -> set[tuple[str, str | None]]:
     return done
 
 
-def _build_messages(system_prompt: str, item: dict, single_turn: bool) -> list[dict]:
+def _build_messages(system_prompt: str, item: dict, single_turn: bool, max_chars: int = 8000) -> list[dict]:
     """Return the messages payload for `llm.chat`.
 
     Some Gemma variants don't accept a `system` role; if `single_turn=True` we
     fold the system content into the user turn so the chat template stays happy.
+    Oversized outlier inputs (e.g. malformed OpenAlex abstracts) are truncated
+    so they never exceed `max_model_len` and abort an 8k-item batch.
     """
-    user_content = format_user_prompt(item["sector"], item["policy_text"])
+    text = item["policy_text"]
+    if max_chars > 0 and len(text) > max_chars:
+        text = text[:max_chars]
+    user_content = format_user_prompt(item["sector"], text)
     if single_turn:
         return [{"role": "user", "content": system_prompt + "\n\n" + user_content}]
     return [
@@ -203,7 +208,7 @@ def _generate_chunks(llm, sampling, system_prompt: str, items: list[dict], args)
     for start in range(0, len(items), args.chunk_size):
         chunk = items[start : start + args.chunk_size]
         messages_batch = [
-            _build_messages(system_prompt, it, args.single_turn) for it in chunk
+            _build_messages(system_prompt, it, args.single_turn, args.max_input_chars) for it in chunk
         ]
         outputs = llm.chat(messages_batch, sampling, use_tqdm=True)
         yield [
@@ -357,6 +362,8 @@ def main() -> None:
     ap.add_argument("--gpu-memory-utilization", type=float, default=0.92)
     ap.add_argument("--chunk-size", type=int, default=8_000,
                     help="items per generate() call — trades throughput for flush frequency")
+    ap.add_argument("--max-input-chars", type=int, default=8_000,
+                    help="truncate outlier texts to stay safely within --max-model-len")
     ap.add_argument("--single-turn", action="store_true",
                     help="fold system role into user turn (needed for Gemma variants "
                          "that reject system)")

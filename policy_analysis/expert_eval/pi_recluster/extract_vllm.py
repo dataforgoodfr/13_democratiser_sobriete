@@ -104,7 +104,7 @@ def _generate_chunks(llm, sampling, prompt: str, items: list[dict], args):
         chunk = items[start : start + args.chunk_size]
         messages = [
             [{"role": "system", "content": prompt},
-             {"role": "user", "content": it["text"]}]
+             {"role": "user", "content": it["text"][:args.max_input_chars] if args.max_input_chars > 0 else it["text"]}]
             for it in chunk
         ]
         outputs = llm.chat(messages, sampling, use_tqdm=True)
@@ -215,6 +215,8 @@ def main() -> None:
                     default=len(os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")))
     ap.add_argument("--gpu-memory-utilization", type=float, default=0.92)
     ap.add_argument("--chunk-size", type=int, default=8_000)
+    ap.add_argument("--max-input-chars", type=int, default=10_000,
+                    help="truncate outlier chunks to stay safely within --max-model-len")
     args = ap.parse_args()
 
     if bool(args.queue_dir) == bool(args.items):
