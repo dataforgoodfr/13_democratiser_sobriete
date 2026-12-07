@@ -7,10 +7,10 @@
 #SBATCH --ntasks=1
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
-#SBATCH --time=20:00:00
+#SBATCH --time=10:00:00
 #SBATCH --hint=nomultithread
 #SBATCH --account=utx@a100
-#SBATCH --array=0-9
+#SBATCH --array=0-39
 
 # Policy extraction as a pool of queue workers — successor to
 # policy_extraction/jz_policy_extraction.sh with idempotent resubmit
@@ -30,29 +30,34 @@
 #       --outputs "$ROOT/extract/outputs" --out "$ROOT/policies.parquet"
 
 module purge
-conda deactivate
+conda deactivate 2>/dev/null || true
 module load arch/a100
-module load miniforge/25.9.1
-conda activate vllmenv
+module load miniforge/26.9.4-2
+conda activate "${VLLM_ENV:-$WORK/envs/vllm-latest}"
 export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH
 
 # Compute nodes are offline — fail fast on any accidental hub call.
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
+export VLLM_CACHE_ROOT=${VLLM_CACHE_ROOT:-$SCRATCH/vllm_cache}
 
 ROOT=${ROOT:-$WORK/pi_recluster}
-MODEL_DIR=${MODEL_DIR:-$DSDIR/HuggingFace_Models/mistralai/Mistral-Small-3.2-24B-Instruct-2506}
+QUEUE_DIR=${QUEUE_DIR:-$ROOT/extract/queue}
+OUT_DIR=${OUT_DIR:-$ROOT/extract/outputs}
+MODEL_DIR=${MODEL_DIR:-$DSDIR/HuggingFace_Models/google/gemma-4-31B-it}
 PROMPT=${PROMPT:-../../policy_extraction/POLICIES_EXTRACTION_PROMPT.txt}
 export PIPELINE_EVENTS_DIR=${PIPELINE_EVENTS_DIR:-$ROOT/events}
 
 set -x
 cd "$WORK/13_democratiser_sobriete/policy_analysis/expert_eval/pi_recluster"
 
-python fsqueue.py requeue-stale --root "$ROOT/extract/queue" --ttl "${STALE_TTL:-7200}"
+if [ "${SLURM_ARRAY_TASK_ID:-0}" = "0" ]; then
+    python fsqueue.py requeue-stale --root "$QUEUE_DIR" --ttl "${STALE_TTL:-7200}"
+fi
 
 srun python extract_vllm.py \
-    --queue-dir "$ROOT/extract/queue" \
-    --out-dir "$ROOT/extract/outputs" \
+    --queue-dir "$QUEUE_DIR" \
+    --out-dir "$OUT_DIR" \
     --prompt "$PROMPT" \
     --model "$MODEL_DIR" \
     ${EXTRACT_EXTRA_ARGS:-}

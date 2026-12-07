@@ -29,6 +29,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import copy
 import importlib
 import json
 import os
@@ -62,19 +63,20 @@ def _load_done(path: Path) -> set[tuple[str, str | None]]:
     if not path.exists():
         return set()
     done: set[tuple[str, str | None]] = set()
-    for line in path.read_text().splitlines():
-        if not line.strip():
-            continue
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if "error" in rec:
-            continue
-        uid = rec.get("policy_uid")
-        cuid = rec.get("cluster_uid")
-        if uid:
-            done.add((uid, cuid))
+    with path.open() as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if "error" in rec:
+                continue
+            uid = rec.get("policy_uid")
+            cuid = rec.get("cluster_uid")
+            if uid:
+                done.add((uid, cuid))
     return done
 
 
@@ -113,7 +115,44 @@ def _record_from_output(item: dict, model_id: str, raw_text: str) -> dict:
     return {**base, **parsed}
 
 
-def _sampling_extra() -> dict:
+def _strip_reasoning_from_prompt(prompt: str) -> str:
+    """Remove 'reasoning' lines from schema and few-shot JSON answers when --no-reasoning is set."""
+    out_lines: list[str] = []
+    skip_cont = False
+    for line in prompt.splitlines():
+        if line.lstrip().startswith('"reasoning":'):
+            skip_cont = not line.rstrip().endswith(",")
+            continue
+        if skip_cont:
+            if line.strip() == "}":
+                skip_cont = False
+            else:
+                continue
+        if line.startswith("Answer: "):
+            try:
+                ans = json.loads(line[len("Answer: "):])
+                ans.pop("reasoning", None)
+                line = "Answer: " + json.dumps(ans)
+            except json.JSONDecodeError:
+                pass
+        out_lines.append(line)
+    return "\n".join(out_lines) + (
+        '\n\nIMPORTANT: Omit the "reasoning" field. '
+        'Return ONLY a compact JSON object without "reasoning".'
+    )
+
+
+def _active_schema(no_reasoning: bool) -> dict:
+    if not no_reasoning:
+        return RESPONSE_JSON_SCHEMA
+    schema = copy.deepcopy(RESPONSE_JSON_SCHEMA)
+    schema.get("properties", {}).pop("reasoning", None)
+    if "required" in schema:
+        schema["required"] = [k for k in schema["required"] if k != "reasoning"]
+    return schema
+
+
+def _sampling_extra(schema: dict) -> dict:
     """Probe the structured-output API across vLLM versions.
 
     vLLM ≥ 0.11 renamed GuidedDecodingParams → StructuredOutputsParams and
@@ -122,11 +161,11 @@ def _sampling_extra() -> dict:
     """
     try:
         from vllm.sampling_params import GuidedDecodingParams  # vLLM ≤ 0.10
-        return {"guided_decoding": GuidedDecodingParams(json=RESPONSE_JSON_SCHEMA)}
+        return {"guided_decoding": GuidedDecodingParams(json=schema)}
     except ImportError:
         try:
             from vllm.sampling_params import StructuredOutputsParams  # vLLM ≥ 0.11
-            return {"structured_outputs": StructuredOutputsParams(json=RESPONSE_JSON_SCHEMA)}
+            return {"structured_outputs": StructuredOutputsParams(json=schema)}
         except ImportError:
             print("[warn] no structured-output API found in this vLLM; "
                   "relying on prompt + JSON validation only. "
@@ -138,17 +177,24 @@ def _sampling_extra() -> dict:
 def _make_llm(args):
     from vllm import LLM, SamplingParams
 
-    print(f"loading model {args.model} on TP={args.tensor_parallel_size} dtype={args.dtype}")
+    schema = _active_schema(args.no_reasoning)
+    max_tokens = args.max_tokens if args.max_tokens is not None else (48 if args.no_reasoning else 350)
+    print(f"loading model {args.model} on TP={args.tensor_parallel_size} dtype={args.dtype} "
+          f"max_model_len={args.max_model_len} max_num_seqs={args.max_num_seqs} "
+          f"no_reasoning={args.no_reasoning} max_tokens={max_tokens}")
     llm = LLM(
         model=args.model,
         dtype=args.dtype,
         max_model_len=args.max_model_len,
+        max_num_seqs=args.max_num_seqs,
+        max_num_batched_tokens=args.max_num_batched_tokens,
         tensor_parallel_size=args.tensor_parallel_size,
         gpu_memory_utilization=args.gpu_memory_utilization,
         enable_prefix_caching=True,
+        enable_chunked_prefill=True,
         trust_remote_code=True,
     )
-    sampling = SamplingParams(temperature=0, max_tokens=350, **_sampling_extra())
+    sampling = SamplingParams(temperature=0, max_tokens=max_tokens, **_sampling_extra(schema))
     return llm, sampling
 
 
@@ -296,11 +342,19 @@ def main() -> None:
                     help="text file of policy_uid to skip (for gold-set eval)")
     ap.add_argument("--model", default="google/gemma-4-12B-it")
     ap.add_argument("--dtype", default="bfloat16",
-                    help="bfloat16 (H100 native) | float16 | float8_e4m3fn")
+                    help="bfloat16 (A100/H100 native) | float16")
     ap.add_argument("--max-model-len", type=int, default=4096,
                     help="max context. Our prompt+output is <2k; we set 4k for headroom")
+    ap.add_argument("--max-num-seqs", type=int, default=512,
+                    help="max concurrent sequences per vLLM iteration")
+    ap.add_argument("--max-num-batched-tokens", type=int, default=32768,
+                    help="max prefill+decode tokens per vLLM iteration")
+    ap.add_argument("--max-tokens", type=int, default=None,
+                    help="override output token cap (default 48 with --no-reasoning, else 350)")
+    ap.add_argument("--no-reasoning", action="store_true",
+                    help="omit post-hoc 'reasoning' field from JSON schema for ~3-5x faster decode")
     ap.add_argument("--tensor-parallel-size", type=int, default=1)
-    ap.add_argument("--gpu-memory-utilization", type=float, default=0.85)
+    ap.add_argument("--gpu-memory-utilization", type=float, default=0.92)
     ap.add_argument("--chunk-size", type=int, default=8_000,
                     help="items per generate() call — trades throughput for flush frequency")
     ap.add_argument("--single-turn", action="store_true",
@@ -325,6 +379,8 @@ def main() -> None:
 
     few_shot = _load_jsonl(Path(args.few_shot)) if args.few_shot else None
     system_prompt = build_system_prompt(few_shot)
+    if args.no_reasoning:
+        system_prompt = _strip_reasoning_from_prompt(system_prompt)
     if few_shot:
         print(f"injecting {len(few_shot)} few-shot examples into system prompt")
 

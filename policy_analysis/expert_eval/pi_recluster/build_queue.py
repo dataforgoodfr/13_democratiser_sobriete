@@ -48,24 +48,38 @@ def main() -> None:
         for out in Path(args.exclude_done_from).glob("*.jsonl"):
             done |= _load_done(out)
 
-    items = [
-        json.loads(l) for l in Path(args.items).read_text().splitlines() if l.strip()
-    ]
-    todo = [it for it in items if (it["policy_uid"], it.get("cluster_uid")) not in done]
-
-    units = 0
-    for start in range(0, len(todo), args.unit_size):
-        chunk = todo[start : start + args.unit_size]
-        name = f"unit_{units:05d}.jsonl"
+    def _flush_unit(buf: list[str], idx: int) -> None:
+        name = f"unit_{idx:05d}.jsonl"
         tmp = root / f".{name}.tmp"
-        tmp.write_text("".join(json.dumps(it) + "\n" for it in chunk))
+        tmp.write_text("".join(buf))
         tmp.rename(root / "todo" / name)
+
+    total = 0
+    enqueued = 0
+    units = 0
+    buf: list[str] = []
+    with Path(args.items).open() as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            total += 1
+            it = json.loads(line)
+            if (it["policy_uid"], it.get("cluster_uid")) in done:
+                continue
+            buf.append(line if line.endswith("\n") else line + "\n")
+            enqueued += 1
+            if len(buf) >= args.unit_size:
+                _flush_unit(buf, units)
+                buf.clear()
+                units += 1
+    if buf:
+        _flush_unit(buf, units)
         units += 1
 
-    skipped = len(items) - len(todo)
-    print(f"{len(items):,} items, {skipped:,} already done, "
-          f"{len(todo):,} enqueued in {units} unit(s) of {args.unit_size:,}")
-    emit("queue_built", queue=str(root), units=units, items=len(todo), skipped_done=skipped)
+    skipped = total - enqueued
+    print(f"{total:,} items, {skipped:,} already done, "
+          f"{enqueued:,} enqueued in {units} unit(s) of {args.unit_size:,}")
+    emit("queue_built", queue=str(root), units=units, items=enqueued, skipped_done=skipped)
 
 
 if __name__ == "__main__":

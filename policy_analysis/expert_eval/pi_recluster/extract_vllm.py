@@ -80,15 +80,22 @@ def _make_llm(args):
     if "mistral" in str(args.model).lower():
         kwargs = {"tokenizer_mode": "mistral", "config_format": "mistral",
                   "load_format": "mistral"}
-    print(f"loading model {args.model} on TP={args.tensor_parallel_size}")
+    print(f"loading model {args.model} on TP={args.tensor_parallel_size} dtype={args.dtype} "
+          f"max_model_len={args.max_model_len} max_num_seqs={args.max_num_seqs}")
     llm = LLM(
         model=args.model,
+        dtype=args.dtype,
+        max_model_len=args.max_model_len,
+        max_num_seqs=args.max_num_seqs,
+        max_num_batched_tokens=args.max_num_batched_tokens,
         tensor_parallel_size=args.tensor_parallel_size,
         gpu_memory_utilization=args.gpu_memory_utilization,
         enable_prefix_caching=True,
+        enable_chunked_prefill=True,
+        trust_remote_code=True,
         **kwargs,
     )
-    sampling = SamplingParams(temperature=0.01, max_tokens=1024, **extra)
+    sampling = SamplingParams(temperature=0.01, max_tokens=args.max_tokens, **extra)
     return llm, sampling
 
 
@@ -199,9 +206,14 @@ def main() -> None:
                     help="prompt file (POLICIES_EXTRACTION_PROMPT.txt)")
     ap.add_argument("--model",
                     default="mistralai/Mistral-Small-3.2-24B-Instruct-2506")
+    ap.add_argument("--dtype", default="bfloat16")
+    ap.add_argument("--max-model-len", type=int, default=4096)
+    ap.add_argument("--max-num-seqs", type=int, default=256)
+    ap.add_argument("--max-num-batched-tokens", type=int, default=16384)
+    ap.add_argument("--max-tokens", type=int, default=1024)
     ap.add_argument("--tensor-parallel-size", type=int,
                     default=len(os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")))
-    ap.add_argument("--gpu-memory-utilization", type=float, default=0.9)
+    ap.add_argument("--gpu-memory-utilization", type=float, default=0.92)
     ap.add_argument("--chunk-size", type=int, default=8_000)
     args = ap.parse_args()
 

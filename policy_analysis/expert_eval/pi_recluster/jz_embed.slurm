@@ -1,15 +1,16 @@
 #!/bin/bash
 #SBATCH --job-name=policy-embed
-#SBATCH --output=%x_%j.out
-#SBATCH --error=%x_%j.err
+#SBATCH --output=%x_%A_%a.out
+#SBATCH --error=%x_%A_%a.err
 #SBATCH --constraint=a100
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
-#SBATCH --time=06:00:00
+#SBATCH --time=02:00:00
 #SBATCH --hint=nomultithread
 #SBATCH --account=utx@a100
+#SBATCH --array=0-7
 
 # Policy embeddings for clustering — an INTERMEDIATE artefact this run:
 # written to $SCRATCH (purged by JZ policy), never uploaded to HF/S3/Qdrant.
@@ -37,23 +38,29 @@ export TRANSFORMERS_OFFLINE=1
 ROOT=${ROOT:-$WORK/pi_recluster}
 MODEL=${MODEL:-Qwen/Qwen3-Embedding-4B}
 INPUT=${INPUT:-$ROOT/policies.parquet}
-OUTPUT=${OUTPUT:-$SCRATCH/pi_recluster/policy_embeddings.parquet}
+SHARD=${SLURM_ARRAY_TASK_ID:-0}
+NUM_SHARDS=${SLURM_ARRAY_TASK_COUNT:-1}
+OUT_DIR=${OUT_DIR:-$SCRATCH/pi_recluster/policy_embeddings}
+OUTPUT="${OUT_DIR}/part_${SHARD}.parquet"
 export PIPELINE_EVENTS_DIR=${PIPELINE_EVENTS_DIR:-$ROOT/events}
 
 set -x
 cd "$WORK/13_democratiser_sobriete/policy_analysis/expert_eval/pi_recluster"
-mkdir -p "$(dirname "$OUTPUT")"
+mkdir -p "$OUT_DIR"
 
 python -c "from _events import emit; emit('stage_start', stage='policy_embed',
-input='$INPUT', model='$MODEL')"
+input='$INPUT', model='$MODEL', shard=$SHARD, num_shards=$NUM_SHARDS)"
 
 srun python ../../compute_embeddings.py \
     --input "$INPUT" \
     --output "$OUTPUT" \
     --text-column policy_text \
-    --model "$MODEL"
+    --model "$MODEL" \
+    --shard "$SHARD" \
+    --num-shards "$NUM_SHARDS" \
+    ${EMBED_EXTRA_ARGS:-}
 rc=$?
 
 python -c "from _events import emit; emit('stage_end', stage='policy_embed',
-status='$([ $rc -eq 0 ] && echo ok || echo failed)', output='$OUTPUT')"
+status='$([ $rc -eq 0 ] && echo ok || echo failed)', output='$OUTPUT', shard=$SHARD)"
 exit $rc

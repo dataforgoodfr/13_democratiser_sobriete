@@ -15,10 +15,8 @@ from vllm import LLM, SamplingParams
 from vllm.sampling_params import StructuredOutputsParams
 
 
-OFFSET = 0
-if "SLURM_ARRAY_TASK_ID" in os.environ:
-    OFFSET = int(os.environ["SLURM_ARRAY_TASK_ID"])
-NJOBS = 10
+OFFSET = int(os.environ.get("SLURM_ARRAY_TASK_ID", 0))
+NJOBS = int(os.environ.get("SLURM_ARRAY_TASK_COUNT", 10))
 BATCH_SIZE = 10_000
 print(f"Running with OFFSET={OFFSET}, NJOBS={NJOBS}, BATCH_SIZE={BATCH_SIZE}")
 
@@ -27,7 +25,7 @@ CLUSTER_FILE = 'cluster_representatives_2026-03-10.csv'
 MAPPING_FILE = 'chunk_cluster_impacts_map_2026-03-11.parquet'
 PROMPT_FILE = "IMPACT_DIRECTION_EXTRACTION_PROMPT.txt"
 OUTPUT_FILE = f"impactdir_extraction_results_{OFFSET}.jsonl"
-MODEL_NAME = "mistralai/Mistral-Small-3.2-24B-Instruct-2506"
+MODEL_NAME = os.environ.get("MODEL_NAME", "mistralai/Mistral-Small-3.2-24B-Instruct-2506")
 NGPUS = len(os.environ["CUDA_VISIBLE_DEVICES"].split(","))
 
 clusters = pd.read_csv(CLUSTER_FILE)
@@ -37,26 +35,30 @@ print('Loaded clusters:', len(clusters))
 mapping = pd.read_parquet(MAPPING_FILE)
 print('Loaded mapping:', len(mapping))
 
-model_path = f"{os.environ['DSDIR']}/HuggingFace_Models/{MODEL_NAME}"
+model_path = MODEL_NAME if os.path.isdir(MODEL_NAME) else f"{os.environ['DSDIR']}/HuggingFace_Models/{MODEL_NAME}"
 
 print("Loading model", MODEL_NAME)
-if "mistral" in MODEL_NAME:
+vllm_common = dict(
+    dtype="bfloat16",
+    max_model_len=4096,
+    max_num_seqs=512,
+    max_num_batched_tokens=32768,
+    tensor_parallel_size=NGPUS,
+    enable_prefix_caching=True,
+    enable_chunked_prefill=True,
+    gpu_memory_utilization=0.92,
+    trust_remote_code=True,
+)
+if "mistral" in MODEL_NAME.lower():
     llm = LLM(
         model_path,
         tokenizer_mode="mistral",
         config_format="mistral",
         load_format="mistral",
-        tensor_parallel_size=NGPUS,
-        enable_prefix_caching=True,
-        gpu_memory_utilization=0.9,
+        **vllm_common,
     )
 else:
-    llm = LLM(
-        model_path,
-        tensor_parallel_size=NGPUS,
-        enable_prefix_caching=True,
-        gpu_memory_utilization=0.9,
-    )
+    llm = LLM(model_path, **vllm_common)
 print("Model loaded successfully")
 
 with open(PROMPT_FILE) as f:

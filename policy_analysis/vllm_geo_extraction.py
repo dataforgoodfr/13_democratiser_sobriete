@@ -15,36 +15,40 @@ from dspy_policies_and_taxonomy_extraction.taxonomy_definition.geographical_taxo
 )
 
 
-OFFSET = int(os.environ["SLURM_ARRAY_TASK_ID"])
-NJOBS = 10
+OFFSET = int(os.environ.get("SLURM_ARRAY_TASK_ID", 0))
+NJOBS = int(os.environ.get("SLURM_ARRAY_TASK_COUNT", 10))
 BATCH_SIZE = 10_000
 print(f"Running with OFFSET={OFFSET}, NJOBS={NJOBS}, BATCH_SIZE={BATCH_SIZE}")
 
 INPUT_FILE = "chunked_conclusions_557k_2026-01-26.parquet"
 OUTPUT_FILE = f"geo_extraction_results_{OFFSET}.jsonl"
-MODEL_NAME = "mistralai/Mistral-Small-3.2-24B-Instruct-2506"
+MODEL_NAME = os.environ.get("MODEL_NAME", "mistralai/Mistral-Small-3.2-24B-Instruct-2506")
 NGPUS = len(os.environ["CUDA_VISIBLE_DEVICES"].split(","))
 
-model_path = f"{os.environ['DSDIR']}/HuggingFace_Models/{MODEL_NAME}"
+model_path = MODEL_NAME if os.path.isdir(MODEL_NAME) else f"{os.environ['DSDIR']}/HuggingFace_Models/{MODEL_NAME}"
 
 print("Loading model", MODEL_NAME)
-if "mistral" in MODEL_NAME:
+vllm_common = dict(
+    dtype="bfloat16",
+    max_model_len=4096,
+    max_num_seqs=256,
+    max_num_batched_tokens=16384,
+    tensor_parallel_size=NGPUS,
+    enable_prefix_caching=True,
+    enable_chunked_prefill=True,
+    gpu_memory_utilization=0.92,
+    trust_remote_code=True,
+)
+if "mistral" in MODEL_NAME.lower():
     llm = LLM(
         model_path,
         tokenizer_mode="mistral",
         config_format="mistral",
         load_format="mistral",
-        tensor_parallel_size=NGPUS,
-        enable_prefix_caching=True,
-        gpu_memory_utilization=0.9,
+        **vllm_common,
     )
 else:
-    llm = LLM(
-        model_path,
-        tensor_parallel_size=NGPUS,
-        enable_prefix_caching=True,
-        gpu_memory_utilization=0.9,
-    )
+    llm = LLM(model_path, **vllm_common)
 
 
 # prompt from Edouard's DSPY optimization

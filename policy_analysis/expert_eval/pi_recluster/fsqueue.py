@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import random
 import time
 from pathlib import Path
 
@@ -36,7 +37,9 @@ def init(root: Path) -> None:
 
 def claim(root: Path, owner: str) -> Path | None:
     """Atomically move one todo unit to claimed/; None when the queue is empty."""
-    for path in sorted((root / "todo").glob("*.jsonl")):
+    candidates = list((root / "todo").glob("*.jsonl"))
+    random.shuffle(candidates)  # avoid GPFS rename lock storms across parallel workers
+    for path in candidates:
         target = root / "claimed" / f"{path.name}{CLAIM_SEP}{owner}"
         try:
             os.rename(path, target)
