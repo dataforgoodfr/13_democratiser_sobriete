@@ -80,17 +80,37 @@ def _load_done(path: Path) -> set[tuple[str, str | None]]:
     return done
 
 
-def _build_messages(system_prompt: str, item: dict, single_turn: bool, max_chars: int = 8000) -> list[dict]:
+def _truncate_to_tokens(text: str, tokenizer, max_tokens: int) -> str:
+    """Cap user text at `max_tokens` model tokens (fast-paths short strings)."""
+    if tokenizer is None or max_tokens <= 0 or len(text) <= max_tokens // 3:
+        return text
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    if len(ids) <= max_tokens:
+        return text
+    return tokenizer.decode(ids[:max_tokens], skip_special_tokens=True)
+
+
+def _build_messages(
+    system_prompt: str,
+    item: dict,
+    single_turn: bool,
+    max_chars: int = 8000,
+    tokenizer=None,
+    max_user_tokens: int = 0,
+) -> list[dict]:
     """Return the messages payload for `llm.chat`.
 
     Some Gemma variants don't accept a `system` role; if `single_turn=True` we
     fold the system content into the user turn so the chat template stays happy.
-    Oversized outlier inputs (e.g. malformed OpenAlex abstracts) are truncated
-    so they never exceed `max_model_len` and abort an 8k-item batch.
+    Oversized outlier inputs (e.g. malformed or non-Latin OpenAlex abstracts)
+    are truncated by both chars and model tokens so they never exceed
+    `max_model_len` and abort an 8k-item batch.
     """
     text = item["policy_text"]
     if max_chars > 0 and len(text) > max_chars:
         text = text[:max_chars]
+    if max_user_tokens > 0:
+        text = _truncate_to_tokens(text, tokenizer, max_user_tokens)
     user_content = format_user_prompt(item["sector"], text)
     if single_turn:
         return [{"role": "user", "content": system_prompt + "\n\n" + user_content}]
@@ -202,7 +222,6 @@ def _make_llm(args):
     sampling = SamplingParams(
         temperature=0,
         max_tokens=max_tokens,
-        truncate_prompt_tokens=args.max_model_len - max_tokens - 16,
         **_sampling_extra(schema),
     )
     return llm, sampling
@@ -210,10 +229,18 @@ def _make_llm(args):
 
 def _generate_chunks(llm, sampling, system_prompt: str, items: list[dict], args):
     """Yield lists of result records, one list per --chunk-size generate() call."""
+    tok = llm.get_tokenizer()
+    sys_tokens = len(tok.encode(system_prompt, add_special_tokens=False))
+    max_gen = sampling.max_tokens or 0
+    max_user_tokens = max(256, args.max_model_len - max_gen - sys_tokens - 128)
     for start in range(0, len(items), args.chunk_size):
         chunk = items[start : start + args.chunk_size]
         messages_batch = [
-            _build_messages(system_prompt, it, args.single_turn, args.max_input_chars) for it in chunk
+            _build_messages(
+                system_prompt, it, args.single_turn, args.max_input_chars,
+                tokenizer=tok, max_user_tokens=max_user_tokens,
+            )
+            for it in chunk
         ]
         outputs = llm.chat(messages_batch, sampling, use_tqdm=True)
         yield [

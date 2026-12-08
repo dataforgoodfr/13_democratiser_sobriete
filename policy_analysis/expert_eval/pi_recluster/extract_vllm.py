@@ -98,20 +98,33 @@ def _make_llm(args):
     sampling = SamplingParams(
         temperature=0.01,
         max_tokens=args.max_tokens,
-        truncate_prompt_tokens=args.max_model_len - args.max_tokens - 16,
         **extra,
     )
     return llm, sampling
 
 
+def _truncate_to_tokens(text: str, tokenizer, max_tokens: int) -> str:
+    """Cap user text at `max_tokens` model tokens (fast-paths short strings)."""
+    if tokenizer is None or max_tokens <= 0 or len(text) <= max_tokens // 3:
+        return text
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    if len(ids) <= max_tokens:
+        return text
+    return tokenizer.decode(ids[:max_tokens], skip_special_tokens=True)
+
+
 def _generate_chunks(llm, sampling, prompt: str, items: list[dict], args):
+    tok = llm.get_tokenizer()
+    sys_tokens = len(tok.encode(prompt, add_special_tokens=False))
+    max_gen = sampling.max_tokens or 0
+    max_user_tokens = max(256, args.max_model_len - max_gen - sys_tokens - 128)
     for start in range(0, len(items), args.chunk_size):
         chunk = items[start : start + args.chunk_size]
-        messages = [
-            [{"role": "system", "content": prompt},
-             {"role": "user", "content": it["text"][:args.max_input_chars] if args.max_input_chars > 0 else it["text"]}]
-            for it in chunk
-        ]
+        messages = []
+        for it in chunk:
+            text = it["text"][:args.max_input_chars] if args.max_input_chars > 0 else it["text"]
+            text = _truncate_to_tokens(text, tok, max_user_tokens)
+            messages.append([{"role": "system", "content": prompt}, {"role": "user", "content": text}])
         outputs = llm.chat(messages, sampling, use_tqdm=True)
         yield [
             _record_from_output(it, args.model, out.outputs[0].text)
