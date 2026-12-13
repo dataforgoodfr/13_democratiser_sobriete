@@ -86,12 +86,11 @@ def fetch_works_for_ids(connector: OpenAlexConnector, pool_nb: int, ids: list[st
                 buffer.append(
                     (
                         connector.get_entity_id_from_url(work["id"]),
+                        # work[field], not work.get(field): pyalex builds "abstract"
+                        # from the inverted index only on item access.
                         *[
-                            work.get(field)
-                            if not isinstance(work[field], dict)
-                            else json.dumps(work[field])
-                            for field in desired_fields
-                            if field != "id"
+                            json.dumps(value) if isinstance(value, dict) else value
+                            for value in (work[field] for field in desired_fields if field != "id")
                         ],
                     )
                 )

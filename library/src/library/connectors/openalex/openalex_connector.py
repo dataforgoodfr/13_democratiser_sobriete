@@ -42,14 +42,46 @@ class OpenAlexConnector:
         # Exponential backoff on 429/5xx instead of failing whole themes.
         pyalex.config.max_retries = int(os.environ.get("OPENALEX_MAX_RETRIES", "8"))
         pyalex.config.retry_backoff_factor = float(os.environ.get("OPENALEX_BACKOFF", "0.5"))
-        pyalex.config.retry_http_codes = [429, 500, 503]
+        pyalex.config.retry_http_codes = [429, 500, 502, 503, 504]
         # Pause between pages to stay under the 10 req/s polite-pool limit.
         self.page_delay = float(os.environ.get("OPENALEX_PAGE_DELAY", "0.15"))
+        # OPENALEX_SEARCH_FIELD=title_and_abstract restricts keyword matching to
+        # titles and abstracts; unset, `search` also matches inside full texts.
+        self.search_field = os.environ.get("OPENALEX_SEARCH_FIELD", "")
+        # OpenAlex rejects searches over 1,500 characters on free plans.
+        self.max_query_chars = int(os.environ.get("OPENALEX_MAX_QUERY_CHARS", "1400"))
+
+    def _search(self, query: str):
+        """Works query for an already sanitized search string."""
+        if self.search_field:
+            return Works().filter(**{self.search_field: {"search": query}})
+        return Works().search(query)
+
+    def split_query(self, query: str) -> list[str]:
+        """Split a long OR query into parts under the length limit.
+
+        The parts overlap in what they match, so callers must deduplicate ids.
+        Queries containing AND are returned whole.
+        """
+        q = self._sanitize_query(query)
+        if len(q) <= self.max_query_chars or " AND " in q:
+            return [q]
+        parts, current = [], ""
+        for term in q.split(" OR "):
+            candidate = f"{current} OR {term}" if current else term
+            if len(candidate) > self.max_query_chars and current:
+                parts.append(current)
+                current = term
+            else:
+                current = candidate
+        if current:
+            parts.append(current)
+        return parts
 
     def count_works(self, query: str, filters: dict = BASE_FILTERS) -> int:
         """Get the count of works matching the query."""
         query = self._sanitize_query(query)
-        return Works().search(query).filter(**filters).count()
+        return self._search(query).filter(**filters).count()
 
     def fetch_works(
         self,
@@ -60,7 +92,7 @@ class OpenAlexConnector:
     ) -> tuple:
         """Fetch works matching the query. Returns an iterator and the total count."""
         query = self._sanitize_query(query)
-        works_pager = Works().search(query).filter(**filters).select(fields)
+        works_pager = self._search(query).filter(**filters).select(fields)
         total_count = works_pager.count()
 
         def work_generator():
@@ -77,7 +109,7 @@ class OpenAlexConnector:
     ) -> tuple:
         """Fetch only the IDs of works matching the query. Returns an iterator and the total count."""
         query = self._sanitize_query(query)
-        works_pager = Works().search(query).filter(**filters).select(["id"])
+        works_pager = self._search(query).filter(**filters).select(["id"])
         total_count = works_pager.count()
 
         def id_generator():
@@ -102,8 +134,17 @@ class OpenAlexConnector:
             works = (
                 Works().filter(openalex_id="|".join(batch_ids)).filter(**filters).select(fields)
             )
-            for work in chain(*works.paginate(per_page=per_page, n_max=None)):
-                yield work
+            # One failing batch must not end the whole fetch: retry it, then
+            # skip it (its ids stay without a title and are picked up on resume).
+            for attempt in range(4):
+                try:
+                    batch = list(chain(*works.paginate(per_page=per_page, n_max=None)))
+                    break
+                except Exception as e:
+                    print(f"Batch at {i} failed (attempt {attempt + 1}): {str(e)[:120]}")
+                    batch = []
+                    time.sleep(10 * (attempt + 1))
+            yield from batch
             time.sleep(self.page_delay)
 
     def get_entity_id_from_url(self, url: str) -> str:

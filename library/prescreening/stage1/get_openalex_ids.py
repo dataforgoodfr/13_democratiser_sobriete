@@ -88,28 +88,29 @@ def fetch_ids_for_theme(connector: OpenAlexConnector, theme: Theme):
     count = 0
     buffer = []
     try:
-        total_works = connector.count_works(query, filters=FILTERS)
-        print(f"  Total works found: {total_works}")
+        # Long queries are split into parts; ids are deduplicated by the db.
+        parts = connector.split_query(query)
+        total_works = sum(connector.count_works(p, filters=FILTERS) for p in parts)
+        print(f"  Total works found: {total_works} ({len(parts)} query part(s))")
         if total_works > MAX_WORKS_PER_THEME:
             print(f'Too many articles found {total_works}, skipping.')
             conn.close()
             return
 
-        id_iterator, total_count = connector.fetch_work_ids(
-            query, per_page=200, filters=FILTERS
-        )
-        for work_id in tqdm(id_iterator, total=total_count, desc=f"Fetching IDs for {desc}"):
-            try:
+        for n_part, part in enumerate(parts, 1):
+            id_iterator, total_count = connector.fetch_work_ids(
+                part, per_page=200, filters=FILTERS
+            )
+            for work_id in tqdm(
+                id_iterator, total=total_count, desc=f"Fetching IDs for {desc} [{n_part}/{len(parts)}]"
+            ):
                 buffer.append((work_id,))
                 count += 1
                 if len(buffer) >= 1000:
                     cursor.executemany("INSERT OR IGNORE INTO works (id) VALUES (?)", buffer)
                     conn.commit()
                     buffer = []
-            except Exception as e:
-                print(f"Error while processing batch, skipping. '{desc}': {e}")
-                continue
-        
+
         # Insert remaining items in the buffer
         if buffer:
             cursor.executemany("INSERT OR IGNORE INTO works (id) VALUES (?)", buffer)
